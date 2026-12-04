@@ -223,7 +223,30 @@ export interface UserMessage {
    * before it, and only this message and later ones are sent to the model.
    */
   kind?: 'summary';
+  /** Present on summaries written by context compaction. */
+  compaction?: CompactionInfo;
 }
+
+/** auto - threshold reached; manual - user action; overflow - the provider reported a too-long context. */
+export type CompactionTrigger = 'auto' | 'manual' | 'overflow';
+
+export interface CompactionInfo {
+  trigger: CompactionTrigger;
+  /** Estimated context size (tokens) before and after compaction. */
+  tokensBefore: number;
+  tokensAfter: number;
+  /** Number of messages newly replaced by the summary (an earlier summary not counted). */
+  summarizedCount: number;
+  /**
+   * Last message that existed when the summary was made. Token usage reported
+   * on messages up to this one predates the compaction and is not trusted.
+   */
+  lastMessageId: string | null;
+}
+
+export type CompactionState =
+  | { status: 'running'; trigger: CompactionTrigger }
+  | { status: 'failed'; trigger: CompactionTrigger; error: ErrorInfo };
 
 /**
  * Provider-native data needed to replay an assistant turn exactly as it was
@@ -452,6 +475,8 @@ export interface RunState {
   retry: RetryNotice | null;
   /** Why the last run ended (null while running or before any run). */
   lastEnd: { reason: RunEndReason; error?: ErrorInfo } | null;
+  /** Context compaction in progress, or the last one that failed (cleared by the next run). */
+  compaction: CompactionState | null;
 }
 
 export interface SessionSnapshot {
@@ -477,6 +502,10 @@ export interface Settings {
   defaultPermissionMode: PermissionMode;
   /** Extra instructions appended to the system prompt for every chat. */
   customInstructions: string;
+  /** Summarize older messages automatically when the context gets full. */
+  autoCompact: boolean;
+  /** Share of the model's context window (percent) that triggers automatic compaction. */
+  compactThresholdPct: number;
   recentProjects: string[];
   lastProjectPath: string | null;
   onboarded: boolean;
@@ -494,6 +523,8 @@ export type SettingsPatch = Partial<
     | 'maxSteps'
     | 'defaultPermissionMode'
     | 'customInstructions'
+    | 'autoCompact'
+    | 'compactThresholdPct'
     | 'lastProjectPath'
     | 'onboarded'
   >

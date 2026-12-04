@@ -68,8 +68,14 @@ function extractErrorType(body: unknown): string {
   return parts.join(' ').toLowerCase();
 }
 
+/**
+ * "The context is too long" across providers: OpenAI/DeepSeek/OpenRouter/Mistral
+ * ("maximum context length"), Anthropic ("prompt is too long"), Gemini ("exceeds the
+ * maximum number of tokens"), xAI ("maximum prompt length"), llama.cpp / LM Studio
+ * ("exceeds the available context size", "context length of only"), Groq ("reduce the length").
+ */
 const CONTEXT_RE =
-  /context[_ ]length|context window|maximum context|prompt is too long|too many tokens|context_length_exceeded|reduce the length|input is too long|exceeds? (?:the )?(?:model'?s? )?(?:maximum )?(?:context|token)/i;
+  /context[_ ]length|context window|context[_ ]size|maximum context|prompt is too long|too many tokens|context_length_exceeded|reduce the length|input is too long|maximum number of tokens|maximum prompt length|exceeds? (?:the )?(?:model'?s? )?(?:maximum )?(?:context|token)/i;
 const TOOLS_RE =
   /does not support tools|doesn'?t support tools|tools? (?:are|is) not supported|tool use is not supported|not support (?:function|tool)|function calling is not|tool_use is not supported|tool calling is not supported|no endpoints found that support tool use/i;
 const MODEL_RE =

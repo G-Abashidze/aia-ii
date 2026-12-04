@@ -42,6 +42,9 @@ const MARKDOWN = [
 // Mock scenarios (keyed by [[marker]] in the user's message)
 // ---------------------------------------------------------------------------
 
+/** When true, summarization (compaction) requests fail. */
+let failSummaries = false;
+
 const scenarios = {
   default: () => ({ text: 'OK.' }),
   plain: () => ({ text: MARKDOWN }),
@@ -96,6 +99,16 @@ const scenarios = {
     step === 0
       ? { thinking: 'I should read the notes.', text: 'Reading notes.', toolCalls: [{ name: 'read_file', args: { path: 'notes.txt' } }] }
       : { text: 'Anthropic adapter: notes read.' },
+  // Reports a nearly full context (mock-gpt has a 32768-token window).
+  bigctx: () => ({ text: 'A long answer that filled most of the context.', usage: { input: 30_000, output: 80 } }),
+  // Context-compaction (summarization) requests.
+  summary: ({ state }) => {
+    if (failSummaries) return { status: 400, body: { error: { message: 'Mock summarization failure', type: 'invalid_request_error' } } };
+    state.n = (state.n ?? 0) + 1;
+    return {
+      text: `## Goal\nSUMMARY-MOCK #${state.n}: the user asked several questions.\n\n## Files\n- \`notes.txt\` – read, unchanged\n\n## Next step\nAnswer the latest question.`,
+    };
+  },
   approvalshot: ({ step }) =>
     step === 0
       ? {
@@ -529,6 +542,90 @@ try {
     assert(String(resultMsg.content[0].content).includes('alpha line'), 'file content in tool_result');
   });
 
+  await scenario('context compaction: automatic, manual button, settings toggle', async () => {
+    await newChat();
+    await pickModel('mock-gpt');
+    await send('ALPHA-OLD first question [[bigctx]]');
+    await waitIdle();
+    await win.waitForSelector(`${tid('context-meter')}.is-danger`);
+    assert(await win.locator(tid('compact-context')).isDisabled(), 'compact button disabled with a single exchange');
+    const summaries0 = mock.chats('summary').length;
+
+    // Automatic: the next request is preceded by a summarization request.
+    await send('second question [[plain]]');
+    await waitIdle(30_000);
+    await win.waitForSelector(`${tid('compaction-divider')}[data-trigger="auto"]`);
+    assert(mock.chats('summary').length === summaries0 + 1, `one summarization request (got ${mock.chats('summary').length - summaries0})`);
+    const sumReq = mock.chats('summary').at(-1);
+    assert(!sumReq.body.tools?.length, 'summarization request carries no tools');
+    assert(JSON.stringify(sumReq.body.messages).includes('ALPHA-OLD'), 'old messages went into the summarization request');
+    const sent1 = JSON.stringify(mock.chats('plain').at(-1).body.messages);
+    assert(sent1.includes('SUMMARY-MOCK #1'), 'next request contains the summary');
+    assert(!sent1.includes('ALPHA-OLD'), 'summarized messages are no longer sent');
+    assert(sent1.includes('second question'), 'latest user message kept verbatim');
+    assert((await win.locator(tid('message-user'), { hasText: 'ALPHA-OLD' }).count()) === 1, 'full history still visible');
+    assert((await win.locator(`${tid('context-meter')}.is-danger`).count()) === 0, 'context meter shows the post-compaction size');
+    await win.click(`${tid('compaction-divider')} ${tid('compaction-toggle')}`);
+    await win.waitForSelector(`${tid('compaction-summary')}:has-text("SUMMARY-MOCK #1")`);
+    assert(await win.locator(tid('compact-context')).isDisabled(), 'nothing new to compact right after compaction');
+    await shot('ka-compaction-auto');
+    await assertNoRawKeys('compaction divider');
+
+    // Manual: the composer button.
+    await send('third question [[plain]]');
+    await waitIdle();
+    assert(await win.locator(tid('compact-context')).isEnabled(), 'compact button enabled');
+    await win.click(tid('compact-context'));
+    await win.waitForSelector(`${tid('compaction-divider')}[data-trigger="manual"]`, { timeout: 20_000 });
+    await waitIdle();
+    assert(mock.chats('summary').length === summaries0 + 2, 'manual compaction sent a summarization request');
+    await send('fourth question [[plain]]');
+    await waitIdle();
+    const sent2 = JSON.stringify(mock.chats('plain').at(-1).body.messages);
+    assert(
+      sent2.includes('SUMMARY-MOCK #2') && !sent2.includes('SUMMARY-MOCK #1') && !sent2.includes('second question') && sent2.includes('third question'),
+      `manual compaction kept only the latest exchange: ${sent2.slice(0, 400)}`,
+    );
+
+    // Settings: turning automatic compaction off.
+    await win.click(tid('open-settings'));
+    await win.click(tid('settings-tab-general'));
+    const toggle = win.locator(tid('settings-auto-compact'));
+    assert((await toggle.getAttribute('aria-checked')) === 'true', 'automatic compaction is on by default');
+    assert((await win.inputValue(tid('settings-compact-threshold'))) === '80', 'default threshold 80 %');
+    await toggle.click();
+    await win.waitForFunction(() => document.querySelector('[data-testid="settings-auto-compact"]')?.getAttribute('aria-checked') === 'false');
+    assert(await win.locator(tid('settings-compact-threshold')).isDisabled(), 'threshold disabled while off');
+    await shot('ka-settings-compaction-off');
+    await win.keyboard.press('Escape');
+    await win.waitForSelector(tid('settings-dialog'), { state: 'detached' });
+    const saved = await invoke('settings:get');
+    assert(saved.value.autoCompact === false, 'toggle persisted');
+    await send('fill it again [[bigctx]]');
+    await waitIdle();
+    const summaries1 = mock.chats('summary').length;
+    await send('no compaction please [[plain]]');
+    await waitIdle();
+    assert(mock.chats('summary').length === summaries1, 'no summarization while the toggle is off');
+    assert((await win.locator(tid('compaction-divider')).count()) === 2, 'no new divider');
+    const on = await invoke('settings:update', { autoCompact: true });
+    assert(on.ok && on.value.autoCompact === true, 'automatic compaction re-enabled');
+
+    // A failing summarization leaves the chat unchanged and says so.
+    failSummaries = true;
+    try {
+      await win.click(tid('compact-context'));
+      await win.waitForSelector(tid('compaction-failed'), { timeout: 20_000 });
+      await waitIdle();
+    } finally {
+      failSummaries = false;
+    }
+    assert((await win.locator(tid('compaction-divider')).count()) === 2, 'no divider after a failed compaction');
+    await win.locator(tid('compaction-failed')).scrollIntoViewIfNeeded();
+    await shot('ka-compaction-failed');
+    await assertNoRawKeys('compaction failure');
+  });
+
   await scenario('Georgian screenshots: settings providers tab', async () => {
     await win.click(tid('open-settings'));
     await win.click(tid('settings-tab-providers'));
@@ -567,6 +664,12 @@ try {
     assert((await lastAssistantText()).includes('სათაური'), 'chat works after restart');
     const last = mock.chats('plain').at(-1);
     assert(last.headers.authorization === `Bearer ${API_KEY}`, 'decrypted key sent after restart');
+    // Compaction dividers and the full history survive the restart.
+    await openSessionByTitle('ALPHA-OLD');
+    await win.waitForFunction(() => document.querySelectorAll('[data-testid="compaction-divider"]').length === 2);
+    const triggers = await win.$$eval(tid('compaction-divider'), (els) => els.map((e) => e.dataset.trigger).join(','));
+    assert(triggers === 'auto,manual', `dividers restored in order: ${triggers}`);
+    assert((await win.locator(tid('message-user'), { hasText: 'ALPHA-OLD' }).count()) === 1, 'full history restored');
   });
 
   // Screenshots in both languages / themes.
@@ -601,8 +704,20 @@ try {
     await win.click(`${tid('provider-row')} >> nth=0`);
     await win.waitForSelector(tid('models-editor'));
     await shot(`${prefix}-settings-provider-edit`);
+    await win.click(tid('settings-tab-general'));
+    await win.waitForSelector(tid('settings-compaction'));
+    await shot(`${prefix}-settings-general`);
+    await assertNoRawKeys(`${prefix} settings general`);
     await win.keyboard.press('Escape');
     await win.waitForSelector(tid('settings-dialog'), { state: 'detached' });
+    // Compaction divider (expanded) and the composer's compact button.
+    await openSessionByTitle('ALPHA-OLD');
+    const divider = win.locator(tid('compaction-divider')).first();
+    await divider.locator(tid('compaction-toggle')).click();
+    await divider.locator(tid('compaction-summary')).waitFor();
+    await divider.scrollIntoViewIfNeeded();
+    await shot(`${prefix}-compaction`);
+    await assertNoRawKeys(`${prefix} compaction`);
   }
 
   await scenario('English + dark theme screenshots', () => screenshotPass('en', 'dark'));

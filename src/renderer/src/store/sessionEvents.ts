@@ -79,6 +79,7 @@ function nextIndicator(prev: SessionIndicator | undefined, event: AgentEvent): S
     case 'draft_tool_call':
     case 'draft_tool_input':
     case 'retrying':
+    case 'compaction_started':
     case 'tool_started':
     case 'tool_output':
     case 'tool_finished':
@@ -94,6 +95,13 @@ function patchSession(snap: SessionSnapshot, event: AgentEvent): Session {
     case 'message_added': {
       if (s.messages.some((m) => m.id === event.message.id)) return s;
       const messages = [...s.messages, event.message];
+      return { ...s, messages, messageCount: Math.max(s.messageCount + 1, messages.length) };
+    }
+    case 'compaction_finished': {
+      if (s.messages.some((m) => m.id === event.message.id)) return s;
+      const idx = event.beforeMessageId ? s.messages.findIndex((m) => m.id === event.beforeMessageId) : -1;
+      const messages =
+        idx === -1 ? [...s.messages, event.message] : [...s.messages.slice(0, idx), event.message, ...s.messages.slice(idx)];
       return { ...s, messages, messageCount: Math.max(s.messageCount + 1, messages.length) };
     }
     case 'todos_updated':

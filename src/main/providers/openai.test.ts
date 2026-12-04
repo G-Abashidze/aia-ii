@@ -209,6 +209,31 @@ describe('OpenAI adapter', () => {
     expect(s.requests).toHaveLength(1);
   });
 
+  it.each([
+    ['OpenAI', { error: { message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 130512 tokens.", type: 'invalid_request_error', code: 'context_length_exceeded' } }],
+    ['Gemini', { error: { message: 'The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).', code: 400 } }],
+    ['xAI', { error: { message: "This model's maximum prompt length is 131072 but the request contains 200000 tokens." } }],
+    ['llama.cpp', { error: { code: 400, message: 'the request exceeds the available context size, try increasing it', type: 'exceed_context_size_error' } }],
+    ['Groq', { error: { message: 'Please reduce the length of the messages or completion.', type: 'invalid_request_error' } }],
+  ])('maps a %s context overflow to context_length without retrying', async (_name, body) => {
+    const { provider, server: s } = await setup((_r, res) => {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    });
+    const r = await provider.chat(req(), () => {});
+    expect(r.stopReason).toBe('error');
+    expect(r.error?.code).toBe('context_length');
+    expect(s.requests).toHaveLength(1);
+  });
+
+  it('maps a context overflow reported inside the stream', async () => {
+    const { provider } = await setup(async (_r, res) => {
+      await writeSse(res, [{ error: { message: 'Context length exceeded: 40000 > 32768', type: 'invalid_request_error' } }]);
+    });
+    const r = await provider.chat(req(), () => {});
+    expect(r.error?.code).toBe('context_length');
+  });
+
   it('detects "does not support tools"', async () => {
     const { provider } = await setup((_r, res) => {
       res.writeHead(400, { 'Content-Type': 'application/json' });

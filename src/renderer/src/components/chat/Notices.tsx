@@ -80,6 +80,20 @@ export function MaxStepsNotice({ onContinue, disabled }: { onContinue: () => voi
   );
 }
 
+export function CompactionFailedNotice({ error }: { error: ErrorInfo }) {
+  const { t, te } = useT();
+  return (
+    <div className="error-block" role="alert" data-testid="compaction-failed" data-code={error.code}>
+      <CircleAlert size={16} className="error-block-icon" aria-hidden="true" />
+      <div className="error-block-main">
+        <div className="error-block-text">{t('chat.compactFailed')}</div>
+        <div className="notice-sub">{te(error)}</div>
+        <ErrorDetails error={error} />
+      </div>
+    </div>
+  );
+}
+
 export function StoppedNotice() {
   const { t } = useT();
   return (

@@ -198,6 +198,11 @@ export interface AgentService {
   send(sessionId: string, text: string): Promise<void>;
   cancel(sessionId: string): Promise<void>;
   resolveApproval(sessionId: string, approvalId: string, decision: ApprovalDecision): Promise<void>;
+  /**
+   * Manual context compaction, run in the background like send(). Rejects with
+   * AiaError('busy') if a run is active and 'invalid_input' if there is nothing to compact.
+   */
+  compact(sessionId: string): Promise<void>;
   onEvent(listener: (event: AgentEvent) => void): () => void;
   /** Cancels all runs and flushes pending saves (app quit). */
   dispose(): Promise<void>;

@@ -5,7 +5,7 @@ import { focusComposer, sendMessage, setComposerText, toast } from '../../store/
 import { toErrorInfo } from '../../api';
 import { ApprovalCard } from './ApprovalCard';
 import { AssistantRow, DraftRow, EMPTY_LIVE, UserRow, WorkingIndicator } from './Messages';
-import { ErrorBlock, MaxStepsNotice, RetryBanner, StoppedNotice } from './Notices';
+import { CompactionFailedNotice, ErrorBlock, MaxStepsNotice, RetryBanner, StoppedNotice } from './Notices';
 
 /** Maps toolCallId -> result across all tool messages. */
 export function collectResults(messages: ChatMessage[]): Record<string, ToolResultPart> {
@@ -56,7 +56,9 @@ export function Transcript({ snapshot }: { snapshot: SessionSnapshot }) {
     lastMessage.error.code === lastEnd.error.code;
 
   const liveRunning = Object.values(run.liveTools).some((l) => l.status === 'running' && !l.result);
-  const showWorking = run.running && !run.draft && run.pendingApprovals.length === 0 && !liveRunning && !run.retry;
+  const compacting = run.compaction?.status === 'running';
+  const showWorking =
+    run.running && !run.draft && run.pendingApprovals.length === 0 && !liveRunning && !run.retry && !compacting;
 
   return (
     <div className="transcript" role="log" aria-live="off">
@@ -83,6 +85,12 @@ export function Transcript({ snapshot }: { snapshot: SessionSnapshot }) {
       {run.draft && <DraftRow draft={run.draft} />}
       {run.retry && <RetryBanner key={run.retry.attempt} notice={run.retry} />}
       {showWorking && <WorkingIndicator label={t('chat.working')} />}
+      {compacting && (
+        <div data-testid="compaction-running">
+          <WorkingIndicator label={t('chat.compacting')} />
+        </div>
+      )}
+      {run.compaction?.status === 'failed' && <CompactionFailedNotice error={run.compaction.error} />}
 
       {lastEnd?.reason === 'error' && lastEnd.error && !endErrorDuplicated && lastEnd.error.code !== 'cancelled' && (
         <ErrorBlock error={lastEnd.error} onRetry={retry} />

@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import { Brain, ChevronRight, ScrollText } from 'lucide-react';
+import { Brain, ChevronRight, ListCollapse, ScrollText } from 'lucide-react';
 import type { AssistantDraft, AssistantMessage, LiveTool, ToolResultPart, UserMessage } from '@shared/types';
 import { useT } from '../../i18n';
 import { parsePartialJson } from '../../lib/toolSummary';
@@ -10,25 +10,58 @@ import { ToolCard } from './ToolCard';
 
 export const EMPTY_LIVE: Record<string, LiveTool> = {};
 
-export const UserRow = memo(function UserRow({ message }: { message: UserMessage }) {
-  const { t } = useT();
+/** Marks where the context was compacted; the summary the model sees is expandable. */
+function CompactionDivider({ message }: { message: UserMessage }) {
+  const { t, tn, num } = useT();
   const [open, setOpen] = useState(false);
-  if (message.kind === 'summary') {
-    return (
-      <div className="summary-row" data-testid="message-summary">
-        <button type="button" className="summary-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <ScrollText size={14} aria-hidden="true" />
-          <span>{t('chat.summary')}</span>
+  const info = message.compaction;
+  const title = info ? t(`chat.compacted.${info.trigger}`) : t('chat.summary');
+  const bodyId = `summary-${message.id}`;
+  return (
+    <div
+      className={`compaction${open ? ' is-open' : ''}`}
+      data-testid="compaction-divider"
+      data-trigger={info?.trigger ?? 'legacy'}
+      data-message-id={message.id}
+    >
+      <div className="compaction-line">
+        <span className="compaction-rule" aria-hidden="true" />
+        <button
+          type="button"
+          className="compaction-toggle"
+          aria-expanded={open}
+          aria-controls={bodyId}
+          title={open ? t('chat.hideSummary') : t('chat.showSummary')}
+          onClick={() => setOpen(!open)}
+          data-testid="compaction-toggle"
+        >
+          <ListCollapse size={14} aria-hidden="true" />
+          <span className="compaction-title">{title}</span>
+          {info && <span className="compaction-meta">{tn('chat.compactedCount', info.summarizedCount)}</span>}
           <ChevronRight size={14} className={`chevron${open ? ' is-open' : ''}`} aria-hidden="true" />
         </button>
-        {open && (
-          <div className="summary-body">
-            <Markdown text={message.text} />
-          </div>
-        )}
+        <span className="compaction-rule" aria-hidden="true" />
       </div>
-    );
-  }
+      {open && (
+        <div className="compaction-body" id={bodyId} data-testid="compaction-summary">
+          <div className="compaction-hint">
+            <ScrollText size={13} aria-hidden="true" />
+            <span>
+              {t('chat.compactedHint')}
+              {info && info.tokensBefore > 0 && (
+                <> {t('chat.compactedTokens', { before: num(info.tokensBefore), after: num(info.tokensAfter) })}</>
+              )}
+            </span>
+          </div>
+          <Markdown text={message.text} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export const UserRow = memo(function UserRow({ message }: { message: UserMessage }) {
+  if (message.kind === 'summary') return <CompactionDivider message={message} />;
   return (
     <div className="msg msg-user" data-testid="message-user" data-message-id={message.id}>
       <div className="msg-user-bubble">{message.text}</div>

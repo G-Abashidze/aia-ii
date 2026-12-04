@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, Info, Monitor, Moon, Plug, Plus, SlidersHorizontal, Sun, Trash2 } from 'lucide-react';
+import { COMPACT_THRESHOLD_DEFAULT, COMPACT_THRESHOLD_MAX, COMPACT_THRESHOLD_MIN } from '@shared/compaction';
 import { PROVIDER_PRESETS } from '@shared/presets';
 import type { PermissionMode, ShellPreference, ThemePreference } from '@shared/types';
 import { call, toErrorInfo } from '../../api';
@@ -16,7 +17,7 @@ import {
 } from '../../store/app';
 import { Button } from '../ui/Button';
 import { ConfirmDialog, Dialog } from '../ui/Dialog';
-import { Segmented, SelectField, TextArea, TextField } from '../ui/fields';
+import { Segmented, SelectField, TextArea, TextField, Toggle } from '../ui/fields';
 import { ModelsEditor, PresetPicker, ProviderForm, type PresetChoice } from './ProviderForm';
 
 export function SettingsDialog() {
@@ -82,6 +83,7 @@ function NumberSetting({
   max,
   onCommit,
   testId,
+  disabled,
 }: {
   label: string;
   hint?: string;
@@ -90,6 +92,7 @@ function NumberSetting({
   max: number;
   onCommit: (n: number) => void;
   testId: string;
+  disabled?: boolean;
 }) {
   const [text, setText] = useState(String(value));
   useEffect(() => setText(String(value)), [value]);
@@ -115,6 +118,7 @@ function NumberSetting({
         if (e.key === 'Enter') commit();
       }}
       data-testid={testId}
+      disabled={disabled}
       fieldClassName="field-narrow"
     />
   );
@@ -197,6 +201,29 @@ function GeneralTab() {
           max={1000}
           onCommit={(n) => void updateSettings({ maxSteps: n })}
           testId="settings-max-steps"
+        />
+      </div>
+      <div className="settings-group" data-testid="settings-compaction">
+        <Toggle
+          checked={settings.autoCompact}
+          onChange={(autoCompact) => void updateSettings({ autoCompact })}
+          label={t('settings.autoCompact')}
+          hint={t('settings.autoCompactHint')}
+          testId="settings-auto-compact"
+        />
+        <NumberSetting
+          label={t('settings.compactThreshold')}
+          hint={t('settings.compactThresholdHint', {
+            min: COMPACT_THRESHOLD_MIN,
+            max: COMPACT_THRESHOLD_MAX,
+            default: COMPACT_THRESHOLD_DEFAULT,
+          })}
+          value={settings.compactThresholdPct}
+          min={COMPACT_THRESHOLD_MIN}
+          max={COMPACT_THRESHOLD_MAX}
+          disabled={!settings.autoCompact}
+          onCommit={(n) => void updateSettings({ compactThresholdPct: n })}
+          testId="settings-compact-threshold"
         />
       </div>
       <div className="field">

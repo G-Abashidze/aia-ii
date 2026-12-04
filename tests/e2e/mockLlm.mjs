@@ -8,8 +8,10 @@
 // Conversations are scripted per turn. The last "real" user message selects a
 // scenario by a marker like `[[multi]]`; the step is the number of assistant
 // turns since that message. A scenario returns a Reply:
-//   { text?, toolCalls?: [{ name, args }], chunk?, delayMs?, status?, body?, headers? }
-// `status` turns the reply into an HTTP error (body is sent as JSON).
+//   { text?, toolCalls?: [{ name, args }], chunk?, delayMs?, status?, body?, headers?, usage?: { input, output } }
+// `status` turns the reply into an HTTP error (body is sent as JSON); `usage`
+// overrides the reported token counts. Requests whose system prompt says
+// "summarizing a conversation" (context compaction) use the `summary` scenario.
 // When the request carries no native tools but the scenario wants tool calls,
 // they are written as prompt-mode `<tool_call>` text blocks.
 import { createServer } from 'node:http';
@@ -32,6 +34,18 @@ function textOf(content) {
       .join('');
   }
   return '';
+}
+
+/** The system prompt of a chat request in any protocol. */
+export function systemText(protocol, body) {
+  if (protocol === 'anthropic') {
+    const s = body.system;
+    return typeof s === 'string' ? s : Array.isArray(s) ? s.map((b) => b?.text ?? '').join('\n') : '';
+  }
+  return (body.messages ?? [])
+    .filter((m) => m.role === 'system')
+    .map((m) => textOf(m.content))
+    .join('\n');
 }
 
 /**
@@ -77,6 +91,14 @@ export async function startMockLlm({ scenarios = {}, models = { openai: ['mock-g
   const state = new Map();
 
   function pickReply(protocol, body) {
+    // Context-compaction requests (tool-less, dedicated system prompt) go to the `summary` scenario.
+    if (/summarizing a conversation/i.test(systemText(protocol, body))) {
+      const marker = 'summary';
+      if (!state.has(marker)) state.set(marker, {});
+      const scenario = scenarios.summary ?? (() => ({ text: '## Goal\nMock summary.' }));
+      const conv = normalize(protocol, body);
+      return { marker, step: 0, reply: scenario({ protocol, step: 0, conv, body, state: state.get(marker) }) ?? { text: 'Summary.' } };
+    }
     const conv = normalize(protocol, body);
     let lastUser = -1;
     for (let i = conv.length - 1; i >= 0; i--) {
@@ -179,7 +201,7 @@ export async function startMockLlm({ scenarios = {}, models = { openai: ['mock-g
     }
     send({}, calls.length ? 'tool_calls' : 'stop');
     w.write(
-      `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', model: body.model, choices: [], usage: { prompt_tokens: 1200, completion_tokens: 80, total_tokens: 1280 } })}\n\n`,
+      `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', model: body.model, choices: [], usage: { prompt_tokens: reply.usage?.input ?? 1200, completion_tokens: reply.usage?.output ?? 80, total_tokens: (reply.usage?.input ?? 1200) + (reply.usage?.output ?? 80) } })}\n\n`,
     );
     w.write('data: [DONE]\n\n');
     res.end();
@@ -205,7 +227,13 @@ export async function startMockLlm({ scenarios = {}, models = { openai: ['mock-g
         done: false,
       });
     }
-    line({ message: { role: 'assistant', content: '' }, done: true, done_reason: 'stop', prompt_eval_count: 900, eval_count: 40 });
+    line({
+      message: { role: 'assistant', content: '' },
+      done: true,
+      done_reason: 'stop',
+      prompt_eval_count: reply.usage?.input ?? 900,
+      eval_count: reply.usage?.output ?? 40,
+    });
     res.end();
   }
 
@@ -225,7 +253,7 @@ export async function startMockLlm({ scenarios = {}, models = { openai: ['mock-g
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: 1500, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        usage: { input_tokens: reply.usage?.input ?? 1500, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
       },
     });
     let index = 0;

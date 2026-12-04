@@ -13,6 +13,7 @@ import type {
   SessionMeta,
   Settings,
   ToolMessage,
+  UserMessage,
 } from '@shared/types';
 import {
   AiaError,
@@ -69,7 +70,7 @@ type Step = (req: ChatRequest, onEvent: (e: ProviderStreamEvent) => void) => Pro
 
 class ScriptedProvider implements ChatProvider {
   requests: ChatRequest[] = [];
-  constructor(private steps: Step[], private fallback?: Step) {}
+  constructor(public steps: Step[], private fallback?: Step) {}
   async chat(req: ChatRequest, onEvent: (e: ProviderStreamEvent) => void): Promise<ChatResponse> {
     this.requests.push({ ...req, messages: structuredClone(req.messages) });
     const step = this.steps.shift() ?? this.fallback;
@@ -589,6 +590,294 @@ describe('agent service', () => {
       await fresh.removeSession(snap.session.id);
       expect(await fresh.listSessions()).toEqual([]);
       await expect(fresh.openSession(snap.session.id)).rejects.toMatchObject({ info: { code: 'not_found' } });
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ----------------------------------------------------------------- compaction
+
+/** Text reply with explicit usage (and optional Anthropic-style replay data). */
+const reply = (t: string, inputTokens = 100, replay?: unknown): Step => (_req, onEvent) => {
+  onEvent({ type: 'text', text: t });
+  return {
+    parts: [{ type: 'text', text: t }],
+    stopReason: 'end',
+    usage: { inputTokens, outputTokens: 5 },
+    ...(replay ? { replay: { kind: 'anthropic' as const, model: 'm1', data: replay } } : {}),
+  };
+};
+
+const summaryReply = (t = 'SUMMARY TEXT'): Step => () => ({
+  parts: [{ type: 'text', text: t }],
+  stopReason: 'end',
+  usage: { inputTokens: 300, outputTokens: 40 },
+});
+
+const contextTooLong: Step = () => ({
+  parts: [],
+  stopReason: 'error',
+  error: { code: 'context_length', message: 'prompt is too long: 9000 tokens > 8192 maximum', status: 400 },
+});
+
+/** Window of the fake provider: 8192 tokens -> automatic compaction above 6144. */
+const OVER_LIMIT = 7_000;
+
+async function runTurn(h: Harness, text: string): Promise<Extract<AgentEvent, { type: 'run_finished' }>> {
+  h.events.length = 0;
+  await h.service.send(h.sessionId, text);
+  return h.finished();
+}
+
+function userTexts(messages: ChatMessage[]): string[] {
+  return messages.flatMap((m) => (m.role === 'user' ? [m.text] : []));
+}
+
+describe('context compaction', () => {
+  it('compacts automatically before a request when the context is over the threshold', async () => {
+    const h = await setup([reply('first answer', OVER_LIMIT), summaryReply(), reply('second answer')]);
+    await runTurn(h, 'one OLD-REQUEST');
+    const fin = await runTurn(h, 'two');
+    expect(fin.reason).toBe('completed');
+
+    const [, summaryReq, mainReq] = h.provider.requests;
+    expect(summaryReq!.tools).toEqual([]);
+    expect(summaryReq!.system).toContain('summarizing a conversation');
+    expect(userTexts(summaryReq!.messages)[0]).toContain('OLD-REQUEST');
+    expect(userTexts(summaryReq!.messages)[0]).toContain('first answer');
+    const sent = mainReq!.messages;
+    expect(sent.map((m) => m.role)).toEqual(['user', 'user']);
+    expect((sent[0] as UserMessage).text).toMatch(/^\[Context summary\][\s\S]*SUMMARY TEXT/);
+    expect(JSON.stringify(sent)).not.toContain('OLD-REQUEST');
+
+    const types = h.events.map((e) => e.type);
+    expect(types.indexOf('compaction_started')).toBeLessThan(types.indexOf('compaction_finished'));
+    expect(types.indexOf('compaction_finished')).toBeLessThan(types.indexOf('draft_started'));
+    const done = h.events.find((e) => e.type === 'compaction_finished');
+    const snap = await h.service.openSession(h.sessionId);
+    const msgs = snap.session.messages;
+    expect(msgs.map((m) => (m.role === 'user' && m.kind === 'summary' ? 'summary' : m.role))).toEqual([
+      'user',
+      'assistant',
+      'summary',
+      'user',
+      'assistant',
+    ]);
+    const summary = msgs[2] as UserMessage;
+    expect(done && done.type === 'compaction_finished' && done.beforeMessageId).toBe(msgs[3]!.id);
+    expect(summary.text).toBe('SUMMARY TEXT');
+    expect(summary.compaction).toMatchObject({ trigger: 'auto', summarizedCount: 2, lastMessageId: msgs[3]!.id });
+    expect(summary.compaction!.tokensBefore).toBeGreaterThan(OVER_LIMIT);
+    expect(summary.compaction!.tokensAfter).toBeLessThan(summary.compaction!.tokensBefore);
+    // summarization usage is counted in the totals
+    expect(snap.session.usage.inputTokens).toBe(OVER_LIMIT + 300 + 100);
+    expect(snap.run.compaction).toBeNull();
+    // the next turn does not compact again (the old usage predates the summary)
+    h.provider.steps.push(reply('third answer'));
+    await runTurn(h, 'three');
+    expect(h.provider.requests).toHaveLength(4);
+    expect((await persisted(h)).messages.filter((m) => m.role === 'user' && m.kind === 'summary')).toHaveLength(1);
+  });
+
+  it('compacts between tool steps of one run without splitting tool calls from results', async () => {
+    const longPath = 'p'.repeat(8_000);
+    const bigCall: Step = (_req, onEvent) => {
+      onEvent({ type: 'tool_call', index: 0, id: 'c1', name: 'read_file' });
+      return {
+        parts: [{ type: 'tool_call', id: 'c1', name: 'read_file', input: { path: longPath } }],
+        stopReason: 'tool_use',
+        usage: { inputTokens: OVER_LIMIT, outputTokens: 10 },
+      };
+    };
+    const h = await setup([reply('hello'), bigCall, summaryReply('MID-RUN SUMMARY'), reply('done')]);
+    await runTurn(h, 'first');
+    const fin = await runTurn(h, 'please GO-REQUEST');
+    expect(fin.reason).toBe('completed');
+    expect(executed).toEqual([`read:${longPath}`]);
+    const mainReq = h.provider.requests[3]!;
+    expect(mainReq.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool']);
+    const summaryText = (mainReq.messages[0] as UserMessage).text;
+    expect(summaryText).toContain('MID-RUN SUMMARY');
+    // the latest user request was summarized away, so it is kept verbatim
+    expect(summaryText).toContain('please GO-REQUEST');
+    expectInvariant(mainReq.messages);
+    const snap = await h.service.openSession(h.sessionId);
+    expectInvariant(snap.session.messages.filter((m) => !(m.role === 'user' && m.kind === 'summary')));
+  });
+
+  it('keeps provider replay data on kept messages and never sends summarized ones', async () => {
+    const h = await setup([reply('a1', 100, ['REPLAY-A']), reply('a2', OVER_LIMIT, ['REPLAY-B']), summaryReply(), reply('a3')]);
+    await runTurn(h, 'one');
+    await runTurn(h, 'two');
+    await runTurn(h, 'three');
+    const sent = h.provider.requests[3]!.messages;
+    expect(userTexts(sent).slice(1)).toEqual(['two', 'three']);
+    const replays = sent.flatMap((m) => (m.role === 'assistant' && m.replay ? [m.replay.data] : []));
+    expect(replays).toEqual([['REPLAY-B']]);
+  });
+
+  it('compacts once and retries when the provider reports a too-long context', async () => {
+    const h = await setup([reply('first answer'), contextTooLong, summaryReply(), reply('after retry')]);
+    await runTurn(h, 'one');
+    const fin = await runTurn(h, 'two');
+    expect(fin.reason).toBe('completed');
+    expect(h.provider.requests).toHaveLength(4);
+    expect(h.provider.requests[2]!.tools).toEqual([]);
+    const snap = await h.service.openSession(h.sessionId);
+    expect(snap.session.messages.some((m) => m.role === 'assistant' && m.error)).toBe(false);
+    const summary = snap.session.messages.find((m) => m.role === 'user' && m.kind === 'summary') as UserMessage;
+    expect(summary.compaction?.trigger).toBe('overflow');
+    expect(h.events.filter((e) => e.type === 'draft_discarded')).toHaveLength(1);
+  });
+
+  it('surfaces the context error when there is nothing to compact or it happens again', async () => {
+    const h = await setup([contextTooLong]);
+    const fin = await runTurn(h, 'only message');
+    expect(fin.reason).toBe('error');
+    expect(fin.error?.code).toBe('context_length');
+    expect(h.provider.requests).toHaveLength(1);
+
+    const h2 = await setup([reply('first'), contextTooLong, summaryReply(), contextTooLong]);
+    await runTurn(h2, 'one');
+    const fin2 = await runTurn(h2, 'two');
+    expect(fin2.error?.code).toBe('context_length');
+    expect(h2.provider.requests).toHaveLength(4); // one compaction, one retry, no loop
+  });
+
+  it('leaves the session unchanged when summarization fails and continues the run', async () => {
+    const failing: Step = () => ({ parts: [], stopReason: 'error', error: { code: 'network', message: 'offline' } });
+    const h = await setup([reply('first answer', OVER_LIMIT), failing, reply('second answer', OVER_LIMIT)]);
+    await runTurn(h, 'one');
+    const fin = await runTurn(h, 'two');
+    expect(fin.reason).toBe('completed');
+    expect(h.events.some((e) => e.type === 'compaction_failed' && e.error.code === 'network')).toBe(true);
+    expect(h.provider.requests[2]!.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+    const snap = await h.service.openSession(h.sessionId);
+    expect(snap.session.messages.some((m) => m.role === 'user' && m.kind === 'summary')).toBe(false);
+    expect(snap.run.compaction).toMatchObject({ status: 'failed', error: { code: 'network' } });
+  });
+
+  it('can be cancelled while summarizing', async () => {
+    const hanging: Step = (req) =>
+      new Promise((resolve) => req.signal.addEventListener('abort', () => resolve({ parts: [], stopReason: 'cancelled' })));
+    const h = await setup([reply('first answer', OVER_LIMIT), hanging]);
+    await runTurn(h, 'one');
+    h.events.length = 0;
+    await h.service.send(h.sessionId, 'two');
+    await h.waitFor((e) => e.type === 'compaction_started');
+    await h.service.cancel(h.sessionId);
+    const fin = await h.finished();
+    expect(fin.reason).toBe('cancelled');
+    expect(h.provider.requests).toHaveLength(2);
+    const snap = await h.service.openSession(h.sessionId);
+    expect(snap.session.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+    expect(snap.run.compaction).toBeNull();
+  });
+
+  it('does not compact when automatic compaction is off', async () => {
+    const h = await setup([reply('first answer', OVER_LIMIT), contextTooLong], { settings: { autoCompact: false } });
+    await runTurn(h, 'one');
+    const fin = await runTurn(h, 'two');
+    expect(fin.error?.code).toBe('context_length');
+    expect(h.provider.requests).toHaveLength(2);
+    expect(h.events.some((e) => e.type === 'compaction_started')).toBe(false);
+  });
+
+  it('honours the configured threshold', async () => {
+    // 5000 of 8192 tokens (~61 %): below the default 80 %, above 50 %
+    const h = await setup([reply('a', 5_000), reply('b')]);
+    await runTurn(h, 'one');
+    await runTurn(h, 'two');
+    expect(h.provider.requests).toHaveLength(2);
+
+    const low = await setup([reply('a', 5_000), summaryReply(), reply('b')], { settings: { compactThresholdPct: 50 } });
+    await runTurn(low, 'one');
+    await runTurn(low, 'two');
+    expect(low.provider.requests).toHaveLength(3);
+    expect(low.provider.requests[1]!.tools).toEqual([]);
+  });
+
+  it('compacts on demand, keeping the latest exchange', async () => {
+    const h = await setup([reply('a1'), reply('a2'), summaryReply('MANUAL SUMMARY')]);
+    await expect(h.service.compact(h.sessionId)).rejects.toMatchObject({ info: { code: 'invalid_input' } });
+    await runTurn(h, 'one');
+    await runTurn(h, 'two');
+    h.events.length = 0;
+    await h.service.compact(h.sessionId);
+    const fin = await h.finished();
+    expect(fin.reason).toBe('completed');
+    expect(h.events.map((e) => e.type)).toEqual([
+      'run_started',
+      'compaction_started',
+      'compaction_finished',
+      'session_updated',
+      'run_finished',
+    ]);
+    const snap = await h.service.openSession(h.sessionId);
+    expect(snap.session.messages.map((m) => (m.role === 'user' && m.kind === 'summary' ? 'summary' : m.role))).toEqual([
+      'user',
+      'assistant',
+      'summary',
+      'user',
+      'assistant',
+    ]);
+    expect((snap.session.messages[2] as UserMessage).compaction?.trigger).toBe('manual');
+    expect(snap.session.contextTokens).toBe((snap.session.messages[2] as UserMessage).compaction?.tokensAfter);
+    // nothing new to compact right after
+    await expect(h.service.compact(h.sessionId)).rejects.toMatchObject({ info: { code: 'invalid_input' } });
+  });
+
+  it('rejects manual compaction while a run is active and cancels cleanly', async () => {
+    const hanging: Step = (req) =>
+      new Promise((resolve) => req.signal.addEventListener('abort', () => resolve({ parts: [], stopReason: 'cancelled' })));
+    const h = await setup([reply('a1'), reply('a2'), hanging]);
+    await runTurn(h, 'one');
+    await runTurn(h, 'two');
+    h.events.length = 0;
+    await h.service.compact(h.sessionId);
+    await h.waitFor((e) => e.type === 'compaction_started');
+    await expect(h.service.send(h.sessionId, 'three')).rejects.toMatchObject({ info: { code: 'busy' } });
+    await expect(h.service.compact(h.sessionId)).rejects.toMatchObject({ info: { code: 'busy' } });
+    await h.service.cancel(h.sessionId);
+    expect((await h.finished()).reason).toBe('cancelled');
+    const snap = await h.service.openSession(h.sessionId);
+    expect(snap.session.messages).toHaveLength(4);
+  });
+
+  it('persists the summary and restores it from a real store', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'aia-compact-data-'));
+    try {
+      const store = new FileSessionStore(dataDir);
+      const settings = new MemorySettings({ ...defaultSettings('en'), providers: [PROVIDER], defaultModel: { providerId: 'p1', modelId: 'm1' } });
+      const provider = new ScriptedProvider([reply('a1', OVER_LIMIT), summaryReply('STORED SUMMARY'), reply('a2'), reply('a3')]);
+      const service = createAgentService({ settings, sessions: store, providers: fakeRegistry(provider), tools: fakeTools() });
+      const snap = await service.createSession({ projectPath: projectDir });
+      for (const text of ['one', 'two']) {
+        const done = new Promise<void>((r) => {
+          const off = service.onEvent((e) => {
+            if (e.type === 'run_finished') {
+              off();
+              r();
+            }
+          });
+        });
+        await service.send(snap.session.id, text);
+        await done;
+      }
+      await service.dispose();
+
+      const fresh = createAgentService({ settings, sessions: store, providers: fakeRegistry(provider), tools: fakeTools() });
+      const reopened = await fresh.openSession(snap.session.id);
+      const summary = reopened.session.messages.find((m) => m.role === 'user' && m.kind === 'summary') as UserMessage;
+      expect(summary.text).toBe('STORED SUMMARY');
+      expect(summary.compaction?.trigger).toBe('auto');
+      expect(reopened.session.messages).toHaveLength(5);
+      const done = new Promise<void>((r) => fresh.onEvent((e) => e.type === 'run_finished' && r()));
+      await fresh.send(snap.session.id, 'three');
+      await done;
+      expect(userTexts(provider.requests.at(-1)!.messages).slice(1)).toEqual(['two', 'three']);
+      await fresh.dispose();
     } finally {
       await rm(dataDir, { recursive: true, force: true });
     }

@@ -17,6 +17,8 @@ function fakeSettings(): SettingsStore & { updates: number } {
     maxSteps: 50,
     defaultPermissionMode: 'ask',
     customInstructions: '',
+    autoCompact: true,
+    compactThresholdPct: 80,
     recentProjects: [],
     lastProjectPath: null,
     onboarded: false,

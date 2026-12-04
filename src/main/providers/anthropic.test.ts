@@ -218,6 +218,24 @@ describe('anthropic adapter (mock server)', () => {
     expect(r.error?.code).toBe('auth');
   });
 
+  it('maps "prompt is too long" and 413 to context_length without retrying', async () => {
+    let n = 0;
+    const provider = await setup((_r, res) => {
+      n++;
+      if (n === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long: 210000 tokens > 200000 maximum' } }));
+      } else {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'request_too_large', message: 'Request exceeds the maximum allowed number of bytes.' } }));
+      }
+    });
+    const r = await provider.chat(req(), () => {});
+    expect(r.error?.code).toBe('context_length');
+    expect(n).toBe(1);
+    expect((await provider.chat(req(), () => {})).error?.code).toBe('context_length');
+  });
+
   it('handles a mid-stream error event', async () => {
     const provider = await setup((_r, res) =>
       sse(res, [

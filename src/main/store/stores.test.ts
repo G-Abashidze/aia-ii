@@ -73,6 +73,19 @@ describe('FileSettingsStore', () => {
     expect(s.providers[0]?.models).toEqual([{ id: 'm', source: 'manual' }]);
   });
 
+  it('adds compaction defaults to old settings files and validates the threshold', async () => {
+    // A settings file written before compaction existed.
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ schemaVersion: 1, language: 'ka', maxSteps: 9, onboarded: true }));
+    const store = new FileSettingsStore(dir);
+    expect(store.get()).toMatchObject({ language: 'ka', maxSteps: 9, autoCompact: true, compactThresholdPct: 80 });
+    await store.update({ autoCompact: false, compactThresholdPct: 70 });
+    await store.update({ compactThresholdPct: 120 } as never);
+    await store.update({ compactThresholdPct: 10 } as never);
+    expect(new FileSettingsStore(dir).get()).toMatchObject({ autoCompact: false, compactThresholdPct: 70 });
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ autoCompact: 'yes', compactThresholdPct: 'many' }));
+    expect(new FileSettingsStore(dir).get()).toMatchObject({ autoCompact: true, compactThresholdPct: 80 });
+  });
+
   it('writes atomically (no temp files left, valid JSON)', async () => {
     const store = new FileSettingsStore(dir);
     await Promise.all(Array.from({ length: 20 }, (_, i) => store.update({ maxSteps: i + 1 })));
@@ -150,6 +163,43 @@ describe('FileSessionStore', () => {
     await Promise.all(saves);
     expect((await store.load('x'))?.title).toBe('v24');
     expect(await readdir(join(dir, 'sessions'))).toEqual(['x.json']);
+  });
+
+  it('keeps compaction summaries and still loads sessions written before compaction existed', async () => {
+    const store = new FileSessionStore(dir);
+    const messages: Session['messages'] = [
+      { id: 'u1', role: 'user', createdAt: 1, text: 'old request' },
+      {
+        id: 's1',
+        role: 'user',
+        createdAt: 2,
+        text: 'summary text',
+        kind: 'summary',
+        compaction: { trigger: 'manual', tokensBefore: 900, tokensAfter: 120, summarizedCount: 1, lastMessageId: 'u2' },
+      },
+      { id: 'u2', role: 'user', createdAt: 3, text: 'new request' },
+    ];
+    await store.save(makeSession('cmp', 5, { messages, contextTokens: 120 }));
+    const loaded = await store.load('cmp');
+    expect(loaded?.messages).toEqual(messages);
+    expect(loaded?.contextTokens).toBe(120);
+
+    // Legacy file: no contextTokens, no summaries, a legacy summary without compaction info.
+    await writeFile(
+      join(dir, 'sessions', 'legacy.json'),
+      JSON.stringify({
+        id: 'legacy',
+        projectPath: 'C:\\proj',
+        createdAt: 1,
+        messages: [
+          { id: 'a', role: 'user', createdAt: 1, text: 'hello' },
+          { id: 'b', role: 'user', createdAt: 2, text: 'older summary', kind: 'summary' },
+        ],
+      }),
+    );
+    const legacy = await store.load('legacy');
+    expect(legacy?.messages).toHaveLength(2);
+    expect(legacy?.contextTokens).toBeNull();
   });
 
   it('removes sessions', async () => {

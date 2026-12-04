@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { COMPACT_THRESHOLD_DEFAULT, COMPACT_THRESHOLD_MAX, COMPACT_THRESHOLD_MIN } from '@shared/compaction';
 import type { Language, ProviderConfig, Settings } from '@shared/types';
 import { AiaError, type SettingsStore } from '../contracts';
 import { SerialQueue, writeFileAtomic } from './atomicWrite';
@@ -23,6 +24,8 @@ export function defaultSettings(locale?: string | null): Settings {
     maxSteps: 50,
     defaultPermissionMode: 'ask',
     customInstructions: '',
+    autoCompact: true,
+    compactThresholdPct: COMPACT_THRESHOLD_DEFAULT,
     recentProjects: [],
     lastProjectPath: null,
     onboarded: false,
@@ -75,6 +78,8 @@ const fieldSchemas = {
   maxSteps: z.number().int().min(1).max(10_000),
   defaultPermissionMode: z.enum(['ask', 'accept_edits']),
   customInstructions: z.string(),
+  autoCompact: z.boolean(),
+  compactThresholdPct: z.number().int().min(COMPACT_THRESHOLD_MIN).max(COMPACT_THRESHOLD_MAX),
   recentProjects: z.array(z.string()).transform((a) => a.slice(0, 10)),
   lastProjectPath: z.string().nullable(),
   onboarded: z.boolean(),

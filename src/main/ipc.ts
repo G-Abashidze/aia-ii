@@ -1,5 +1,6 @@
 import { app, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron';
 import { z } from 'zod';
+import { COMPACT_THRESHOLD_MAX, COMPACT_THRESHOLD_MIN } from '@shared/compaction';
 import type { IpcEventMap, IpcInvokeChannel, IpcInvokeMap, IpcResult } from '@shared/ipc';
 import type { ErrorInfo, ShellKind } from '@shared/types';
 import { AiaError, type AgentService, type ProviderRegistry, type SecretStore, type SettingsStore } from './contracts';
@@ -55,6 +56,8 @@ const settingsPatch = z.strictObject({
   maxSteps: z.number().int().min(1).max(10_000).optional(),
   defaultPermissionMode: permissionMode.optional(),
   customInstructions: z.string().max(50_000).optional(),
+  autoCompact: z.boolean().optional(),
+  compactThresholdPct: z.number().int().min(COMPACT_THRESHOLD_MIN).max(COMPACT_THRESHOLD_MAX).optional(),
   lastProjectPath: z.string().max(4_096).nullable().optional(),
   onboarded: z.boolean().optional(),
 });
@@ -164,6 +167,7 @@ export function registerIpc(deps: IpcDeps): () => void {
       args: z.tuple([id, id, approvalDecision]),
       run: (sessionId, approvalId, decision) => agent.resolveApproval(sessionId, approvalId, decision),
     },
+    'agent:compact': { args: z.tuple([id]), run: (sessionId) => agent.compact(sessionId) },
   };
 
   function isTrustedSender(event: IpcMainInvokeEvent): boolean {

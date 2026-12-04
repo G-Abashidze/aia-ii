@@ -2,8 +2,26 @@ import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { resolve as resolvePath } from 'node:path';
 import type { AgentEvent } from '@shared/ipc';
+import {
+  buildSummaryPrompt,
+  contextBudget,
+  contextMessages,
+  contextStart,
+  estimateContextTokens,
+  estimateMessageTokens,
+  estimateTextTokens,
+  frameSummary,
+  lastUserIndex,
+  renderTranscript,
+  selectCut,
+  SUMMARY_MAX_OUTPUT,
+  SUMMARY_SYSTEM_PROMPT,
+  summaryWithLatestRequest,
+  TAIL_SHARE,
+} from '@shared/compaction';
 import { applyAgentEvent, emptyRunState } from '@shared/runState';
 import type {
+  CompactionTrigger,
   ApprovalDecision,
   ApprovalPayload,
   ApprovalRequest,
@@ -111,13 +129,13 @@ export function makeTitle(text: string): string {
   return `${chars.slice(0, TITLE_MAX).join('').trimEnd()}…`;
 }
 
-/** Messages to send to the model: from the last compaction summary onward. */
-export function contextMessages(messages: ChatMessage[]): ChatMessage[] {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m && m.role === 'user' && m.kind === 'summary') return messages.slice(i);
-  }
-  return messages;
+export { contextMessages };
+
+/** The model-facing copy of the context: summaries get their framing text. */
+function modelMessages(messages: ChatMessage[]): ChatMessage[] {
+  return structuredClone(contextMessages(messages)).map((m) =>
+    m.role === 'user' && m.kind === 'summary' ? { ...m, text: frameSummary(m.text) } : m,
+  );
 }
 
 /**
@@ -406,6 +424,152 @@ export function createAgentService(deps: AgentServiceDeps): AgentService {
     });
   }
 
+  // ------------------------------------------------------------------ compaction
+
+  function addUsage(session: Session, u: ChatResponse['usage']): void {
+    if (!u) return;
+    session.usage.inputTokens += u.inputTokens || 0;
+    session.usage.outputTokens += u.outputTokens || 0;
+    session.usage.cacheReadTokens += u.cacheReadTokens ?? 0;
+    session.usage.cacheWriteTokens += u.cacheWriteTokens ?? 0;
+  }
+
+  /** Prompt overhead (system prompt + tool definitions) for character-based estimates. */
+  function overheadTokens(system: string): number {
+    return estimateTextTokens(system) + estimateTextTokens(JSON.stringify(deps.tools.specs()));
+  }
+
+  function budgetFor(model: ModelRef) {
+    return contextBudget(deps.providers.getConfig(model.providerId), model.modelId, deps.settings.get().compactThresholdPct);
+  }
+
+  /** Where a compaction of the current context would cut (absolute index), or null. */
+  function planCut(session: Session, model: ModelRef, trigger: CompactionTrigger): number | null {
+    const start = contextStart(session.messages);
+    const context = session.messages.slice(start);
+    const budget = budgetFor(model);
+    const cut = selectCut(context, { tailBudget: Math.floor(budget.limit * TAIL_SHARE), manual: trigger === 'manual' });
+    return cut === null ? null : start + cut;
+  }
+
+  type CompactOutcome = 'done' | 'nothing' | 'failed' | 'cancelled';
+
+  /**
+   * Summarizes the context before the chosen cut with the session's own model
+   * (one tool-less request) and inserts the summary before the kept tail.
+   * On failure or cancellation the session is left unchanged.
+   */
+  async function compactContext(
+    entry: Entry,
+    active: ActiveRun,
+    model: ModelRef,
+    provider: ChatProvider,
+    trigger: CompactionTrigger,
+    overhead: number,
+  ): Promise<CompactOutcome> {
+    const session = entry.session;
+    const sessionId = session.id;
+    const signal = active.controller.signal;
+    const cut = planCut(session, model, trigger);
+    if (cut === null) return 'nothing';
+    const start = contextStart(session.messages);
+    const prefix = session.messages.slice(start, cut);
+    const tail = session.messages.slice(cut);
+    const tokensBefore = estimateContextTokens(session.messages.slice(start), overhead);
+    const budget = budgetFor(model);
+
+    emit(entry, { sessionId, type: 'compaction_started', trigger });
+
+    const maxOutput = Math.max(512, Math.min(SUMMARY_MAX_OUTPUT, budget.reserve));
+    const transcriptBudget = Math.max(1_000, budget.window - maxOutput - estimateTextTokens(SUMMARY_SYSTEM_PROMPT) - 1_500);
+    const prompt = buildSummaryPrompt(renderTranscript(prefix, transcriptBudget), session.todos);
+    let response: ChatResponse;
+    try {
+      response = await provider.chat(
+        {
+          model: model.modelId,
+          system: SUMMARY_SYSTEM_PROMPT,
+          messages: [{ id: newId(), role: 'user', createdAt: now(), text: prompt }],
+          tools: [],
+          maxOutputTokens: maxOutput,
+          contextLength: deps.providers.getConfig(model.providerId)?.contextLength ?? null,
+          signal,
+        },
+        (ev) => {
+          if (ev.type === 'retry' && entry.active === active) emit(entry, { sessionId, type: 'retrying', notice: ev.notice });
+        },
+      );
+    } catch (err) {
+      response = signal.aborted ? { parts: [], stopReason: 'cancelled' } : { parts: [], stopReason: 'error', error: toErrorInfo(err) };
+    }
+    addUsage(session, response.usage);
+
+    if (signal.aborted || response.stopReason === 'cancelled') {
+      emit(entry, { sessionId, type: 'compaction_failed', trigger, error: { code: 'cancelled', message: 'Compaction cancelled' } });
+      return 'cancelled';
+    }
+    const summary = (Array.isArray(response.parts) ? response.parts : [])
+      .flatMap((p) => (p.type === 'text' ? [p.text] : []))
+      .join('')
+      .trim();
+    if (response.stopReason === 'error' || response.stopReason === 'refusal' || !summary) {
+      const error: ErrorInfo =
+        response.stopReason === 'error' && response.error
+          ? response.error
+          : { code: response.stopReason === 'refusal' ? 'refusal' : 'unknown', message: 'The model returned no summary.' };
+      emit(entry, { sessionId, type: 'compaction_failed', trigger, error });
+      emitSessionUpdated(entry);
+      void persist(entry);
+      return 'failed';
+    }
+
+    const latestIdx = lastUserIndex(session.messages);
+    const latest = latestIdx >= start && latestIdx < cut ? (session.messages[latestIdx] as UserMessage) : null;
+    const message: UserMessage = {
+      id: newId(),
+      role: 'user',
+      createdAt: now(),
+      kind: 'summary',
+      text: summaryWithLatestRequest(summary, latest),
+      compaction: {
+        trigger,
+        tokensBefore,
+        tokensAfter: 0,
+        summarizedCount: prefix.filter((m) => !(m.role === 'user' && m.kind === 'summary')).length,
+        lastMessageId: tail[tail.length - 1]?.id ?? prefix[prefix.length - 1]?.id ?? null,
+      },
+    };
+    const tokensAfter =
+      overhead + estimateTextTokens(frameSummary(message.text)) + 4 + tail.reduce((n, m) => n + estimateMessageTokens(m), 0);
+    message.compaction!.tokensAfter = tokensAfter;
+
+    session.messages.splice(cut, 0, message);
+    session.messageCount = session.messages.length;
+    session.contextTokens = tokensAfter;
+    session.updatedAt = now();
+    emit(entry, {
+      sessionId,
+      type: 'compaction_finished',
+      message: structuredClone(message),
+      beforeMessageId: tail[0]?.id ?? null,
+    });
+    emitSessionUpdated(entry);
+    void persist(entry);
+    return 'done';
+  }
+
+  async function systemPromptFor(session: Session, workspaceRoot: string): Promise<string> {
+    const settings = deps.settings.get();
+    const projectInstructions = await loadProjectInstructions(workspaceRoot).catch(() => null);
+    return buildSystemPrompt({
+      projectPath: session.projectPath,
+      shell: resolveShell(settings.shell),
+      now: now(),
+      projectInstructions,
+      customInstructions: settings.customInstructions,
+    });
+  }
+
   // ------------------------------------------------------------------ run loop
 
   async function runLoop(
@@ -427,65 +591,92 @@ export function createAgentService(deps: AgentServiceDeps): AgentService {
     appendMessage(entry, userMessage);
     emitSessionUpdated(entry);
 
-    const settings = deps.settings.get();
-    const maxSteps = Math.max(1, settings.maxSteps);
-    const projectInstructions = await loadProjectInstructions(workspaceRoot).catch(() => null);
-    const system = buildSystemPrompt({
-      projectPath: session.projectPath,
-      shell: resolveShell(settings.shell),
-      now: now(),
-      projectInstructions,
-      customInstructions: settings.customInstructions,
-    });
+    const maxSteps = Math.max(1, deps.settings.get().maxSteps);
+    const system = await systemPromptFor(session, workspaceRoot);
+    const overhead = overheadTokens(system);
+    /** After a failed summarization, automatic compaction is off for the rest of this run. */
+    let compactionBroken = false;
 
     for (let step = 0; step < maxSteps; step++) {
       if (signal.aborted) return finishRun(entry, active, 'cancelled');
 
-      const messageId = newId();
-      emit(entry, { sessionId, type: 'draft_started', messageId, model: { ...model } });
+      // Automatic compaction (also between tool steps of one run).
+      const autoCompact = deps.settings.get().autoCompact;
+      let overflowRetried = false;
+      if (autoCompact && !compactionBroken) {
+        const estimate = estimateContextTokens(contextMessages(session.messages), overhead);
+        if (estimate > budgetFor(model).limit) {
+          const outcome = await compactContext(entry, active, model, provider, 'auto', overhead);
+          if (outcome === 'cancelled') return finishRun(entry, active, 'cancelled');
+          if (outcome === 'failed') compactionBroken = true;
+        }
+      }
 
-      const onEvent = (ev: ProviderStreamEvent): void => {
-        if (entry.active !== active) return;
-        switch (ev.type) {
-          case 'text':
-            if (ev.text) emit(entry, { sessionId, type: 'draft_text', text: ev.text });
-            break;
-          case 'thinking':
-            if (ev.text) emit(entry, { sessionId, type: 'draft_thinking', text: ev.text });
-            break;
-          case 'tool_call':
-            emit(entry, { sessionId, type: 'draft_tool_call', index: ev.index, id: ev.id, name: ev.name });
-            break;
-          case 'tool_input':
-            emit(entry, { sessionId, type: 'draft_tool_input', index: ev.index, delta: ev.delta });
-            break;
-          case 'reset':
-            emit(entry, { sessionId, type: 'draft_discarded' });
-            emit(entry, { sessionId, type: 'draft_started', messageId, model: { ...model } });
-            break;
-          case 'retry':
-            emit(entry, { sessionId, type: 'retrying', notice: ev.notice });
-            break;
+      const request = async (messageId: string): Promise<ChatResponse> => {
+        emit(entry, { sessionId, type: 'draft_started', messageId, model: { ...model } });
+        const onEvent = (ev: ProviderStreamEvent): void => {
+          if (entry.active !== active) return;
+          switch (ev.type) {
+            case 'text':
+              if (ev.text) emit(entry, { sessionId, type: 'draft_text', text: ev.text });
+              break;
+            case 'thinking':
+              if (ev.text) emit(entry, { sessionId, type: 'draft_thinking', text: ev.text });
+              break;
+            case 'tool_call':
+              emit(entry, { sessionId, type: 'draft_tool_call', index: ev.index, id: ev.id, name: ev.name });
+              break;
+            case 'tool_input':
+              emit(entry, { sessionId, type: 'draft_tool_input', index: ev.index, delta: ev.delta });
+              break;
+            case 'reset':
+              emit(entry, { sessionId, type: 'draft_discarded' });
+              emit(entry, { sessionId, type: 'draft_started', messageId, model: { ...model } });
+              break;
+            case 'retry':
+              emit(entry, { sessionId, type: 'retrying', notice: ev.notice });
+              break;
+          }
+        };
+        try {
+          return await provider.chat(
+            {
+              model: model.modelId,
+              system,
+              messages: modelMessages(session.messages),
+              tools: deps.tools.specs(),
+              contextLength: deps.providers.getConfig(model.providerId)?.contextLength ?? null,
+              signal,
+            },
+            onEvent,
+          );
+        } catch (err) {
+          return signal.aborted
+            ? { parts: [], stopReason: 'cancelled' }
+            : { parts: [], stopReason: 'error', error: toErrorInfo(err) };
         }
       };
 
-      let response: ChatResponse;
-      try {
-        response = await provider.chat(
-          {
-            model: model.modelId,
-            system,
-            messages: structuredClone(contextMessages(session.messages)),
-            tools: deps.tools.specs(),
-            contextLength: deps.providers.getConfig(model.providerId)?.contextLength ?? null,
-            signal,
-          },
-          onEvent,
-        );
-      } catch (err) {
-        response = signal.aborted
-          ? { parts: [], stopReason: 'cancelled' }
-          : { parts: [], stopReason: 'error', error: toErrorInfo(err) };
+      let messageId = newId();
+      let response = await request(messageId);
+      // Reactive compaction: the provider says the context is too long -> compact once and retry.
+      if (
+        response.stopReason === 'error' &&
+        response.error?.code === 'context_length' &&
+        !signal.aborted &&
+        !overflowRetried &&
+        !compactionBroken &&
+        deps.settings.get().autoCompact
+      ) {
+        overflowRetried = true;
+        emit(entry, { sessionId, type: 'draft_discarded' });
+        const outcome = await compactContext(entry, active, model, provider, 'overflow', overhead);
+        if (outcome === 'cancelled') return finishRun(entry, active, 'cancelled');
+        if (outcome === 'failed') compactionBroken = true;
+        if (outcome === 'done') {
+          messageId = newId();
+          response = await request(messageId);
+        }
       }
 
       let stopReason = response.stopReason;
@@ -515,12 +706,8 @@ export function createAgentService(deps: AgentServiceDeps): AgentService {
       }
 
       if (response.usage) {
-        const u = response.usage;
-        session.usage.inputTokens += u.inputTokens || 0;
-        session.usage.outputTokens += u.outputTokens || 0;
-        session.usage.cacheReadTokens += u.cacheReadTokens ?? 0;
-        session.usage.cacheWriteTokens += u.cacheWriteTokens ?? 0;
-        if (u.inputTokens > 0) session.contextTokens = u.inputTokens;
+        addUsage(session, response.usage);
+        if (response.usage.inputTokens > 0) session.contextTokens = response.usage.inputTokens;
       }
       emitSessionUpdated(entry);
       void persist(entry);
@@ -695,6 +882,48 @@ export function createAgentService(deps: AgentServiceDeps): AgentService {
           if (entry.active === active) finishRun(entry, active, 'error', toErrorInfo(err));
         } finally {
           if (entry.active === active) finishRun(entry, active, 'error', { code: 'unknown', message: 'Run ended unexpectedly' });
+        }
+      })();
+    },
+
+    async compact(sessionId) {
+      if (disposed) throw new AiaError({ code: 'cancelled', message: 'The app is shutting down' });
+      const entry = await getEntry(sessionId);
+      let workspaceRoot: string;
+      try {
+        workspaceRoot = await realpath(entry.session.projectPath);
+      } catch {
+        workspaceRoot = entry.session.projectPath;
+      }
+      if (entry.active) throw new AiaError({ code: 'busy', message: 'A run is already active in this session' });
+      const model = entry.session.model ?? deps.settings.get().defaultModel;
+      if (!model) throw new AiaError({ code: 'no_model', message: 'No model selected' });
+      if (!deps.providers.getConfig(model.providerId)) {
+        throw new AiaError({ code: 'no_provider', message: `Provider ${model.providerId} is not configured` });
+      }
+      if (planCut(entry.session, model, 'manual') === null) {
+        throw new AiaError({ code: 'invalid_input', message: 'There is nothing to compact yet' });
+      }
+      const provider = deps.providers.get(model.providerId);
+
+      const active: ActiveRun = {
+        runId: newId(),
+        controller: new AbortController(),
+        pending: new Map(),
+        done: Promise.resolve(),
+      };
+      entry.active = active;
+      active.done = (async () => {
+        try {
+          emit(entry, { sessionId, type: 'run_started', runId: active.runId });
+          const system = await systemPromptFor(entry.session, workspaceRoot);
+          const outcome = await compactContext(entry, active, model, provider, 'manual', overheadTokens(system));
+          finishRun(entry, active, outcome === 'cancelled' ? 'cancelled' : 'completed');
+        } catch (err) {
+          console.error('[agent] compaction failed', err);
+          if (entry.active === active) finishRun(entry, active, 'error', toErrorInfo(err));
+        } finally {
+          if (entry.active === active) finishRun(entry, active, 'error', { code: 'unknown', message: 'Compaction ended unexpectedly' });
         }
       })();
     },

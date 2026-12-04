@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentEvent } from '@shared/ipc';
 import { emptyRunState } from '@shared/runState';
-import type { CommandApproval, Session, SessionMeta, SessionSnapshot } from '@shared/types';
+import type { CommandApproval, Session, SessionMeta, SessionSnapshot, UserMessage } from '@shared/types';
 import { applySnapshot, reduceAgentEvent, removeSession, renameSession, type SessionsSlice } from './sessionEvents';
 
 function meta(id: string, updatedAt = 1): SessionMeta {
@@ -121,6 +121,40 @@ describe('reduceAgentEvent', () => {
     s = run(s, { sessionId: 'a', type: 'run_finished', runId: 'r', reason: 'error', error: { code: 'auth', message: 'x' } });
     expect(s.open.a?.run.lastEnd).toEqual({ reason: 'error', error: { code: 'auth', message: 'x' } });
     expect(s.indicators.a).toEqual({ running: false, pendingApprovalIds: [] });
+  });
+
+  it('inserts compaction summaries before the kept tail and tracks compaction state', () => {
+    const user = (id: string): UserMessage => ({ id, role: 'user', createdAt: 0, text: id });
+    let s = applySnapshot(empty, { ...snapshot('a'), session: { ...session('a'), messages: [user('u1'), user('u2'), user('u3')], messageCount: 3 } });
+    s = run(s, { sessionId: 'a', type: 'run_started', runId: 'r' }, { sessionId: 'a', type: 'compaction_started', trigger: 'manual' });
+    expect(s.open.a?.run.compaction).toEqual({ status: 'running', trigger: 'manual' });
+    expect(s.indicators.a?.running).toBe(true);
+    const summary: UserMessage = {
+      id: 'sum',
+      role: 'user',
+      createdAt: 1,
+      text: 'S',
+      kind: 'summary',
+      compaction: { trigger: 'manual', tokensBefore: 10, tokensAfter: 5, summarizedCount: 2, lastMessageId: 'u3' },
+    };
+    const done: AgentEvent = { sessionId: 'a', type: 'compaction_finished', message: summary, beforeMessageId: 'u3' };
+    s = run(s, done, done);
+    expect(s.open.a?.session.messages.map((m) => m.id)).toEqual(['u1', 'u2', 'sum', 'u3']);
+    expect(s.open.a?.session.messageCount).toBe(4);
+    expect(s.open.a?.run.compaction).toBeNull();
+    // Unknown anchor (or null) appends.
+    s = run(s, { ...done, message: { ...summary, id: 'sum2' }, beforeMessageId: null });
+    expect(s.open.a?.session.messages.at(-1)?.id).toBe('sum2');
+    s = run(s, {
+      sessionId: 'a',
+      type: 'compaction_failed',
+      trigger: 'auto',
+      error: { code: 'network', message: 'offline' },
+    });
+    expect(s.open.a?.run.compaction).toMatchObject({ status: 'failed', error: { code: 'network' } });
+    s = run(s, { sessionId: 'a', type: 'run_finished', runId: 'r', reason: 'completed' });
+    expect(s.open.a?.run.compaction?.status).toBe('failed');
+    expect(s.indicators.a?.running).toBe(false);
   });
 
   it('sorts the list by updatedAt and supports rename/remove', () => {

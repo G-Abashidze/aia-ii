@@ -320,6 +320,17 @@ export async function sendMessage(text: string): Promise<void> {
   await call('agent:send', sessionId, text);
 }
 
+/** Manual context compaction; progress and result arrive as agent events. */
+export async function compactSession(sessionId: string): Promise<boolean> {
+  try {
+    await call('agent:compact', sessionId);
+    return true;
+  } catch (err) {
+    toast('error', '', toErrorInfo(err));
+    return false;
+  }
+}
+
 export async function cancelRun(sessionId: string): Promise<void> {
   try {
     await call('agent:cancel', sessionId);

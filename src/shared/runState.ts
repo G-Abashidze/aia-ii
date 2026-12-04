@@ -10,7 +10,16 @@ import type { DraftPart, RunState } from './types';
 export const LIVE_OUTPUT_CAP = 200_000;
 
 export function emptyRunState(): RunState {
-  return { running: false, runId: null, draft: null, pendingApprovals: [], liveTools: {}, retry: null, lastEnd: null };
+  return {
+    running: false,
+    runId: null,
+    draft: null,
+    pendingApprovals: [],
+    liveTools: {},
+    retry: null,
+    lastEnd: null,
+    compaction: null,
+  };
 }
 
 function appendDelta(parts: DraftPart[], type: 'text' | 'thinking', text: string): DraftPart[] {
@@ -106,6 +115,19 @@ export function applyAgentEvent(state: RunState, event: AgentEvent): RunState {
         liveTools: {},
         retry: null,
         lastEnd: { reason: event.reason, ...(event.error ? { error: event.error } : {}) },
+        // A failure notice stays visible; an interrupted compaction does not.
+        compaction: state.compaction?.status === 'failed' ? state.compaction : null,
+      };
+    case 'compaction_started':
+      return { ...state, retry: null, compaction: { status: 'running', trigger: event.trigger } };
+    case 'compaction_finished':
+      return { ...state, retry: null, compaction: null };
+    case 'compaction_failed':
+      return {
+        ...state,
+        retry: null,
+        compaction:
+          event.error.code === 'cancelled' ? null : { status: 'failed', trigger: event.trigger, error: event.error },
       };
     case 'todos_updated':
     case 'session_updated':

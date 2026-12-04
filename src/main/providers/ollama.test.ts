@@ -88,6 +88,17 @@ describe('Ollama adapter', () => {
     expect(r.error?.code).toBe('model_not_found');
   });
 
+  it('maps a context overflow to context_length', async () => {
+    const provider = await setup((_r, res) => {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'the input length exceeds the context length' }));
+    });
+    const r = await provider.chat(req(), () => {});
+    expect(r.error?.code).toBe('context_length');
+    const streamed = await setup((_r, res) => ndjson(res, [{ error: 'input length exceeds the context length (4096)' }]));
+    expect((await streamed.chat(req(), () => {})).error?.code).toBe('context_length');
+  });
+
   it('handles an in-stream error line', async () => {
     const provider = await setup((_r, res) => ndjson(res, [{ message: { content: 'a' }, done: false }, { error: 'something broke' }]));
     const r = await provider.chat(req(), () => {});

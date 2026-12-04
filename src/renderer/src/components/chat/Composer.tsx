@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUp, Check, ChevronDown, Cpu, FilePen, Settings2, ShieldCheck, Square } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUp, Check, ChevronDown, Cpu, FilePen, Settings2, ShieldCheck, Shrink, Square } from 'lucide-react';
+import { canCompact } from '@shared/compaction';
 import type { ModelRef, PermissionMode, Session } from '@shared/types';
 import { toErrorInfo } from '../../api';
 import { useT } from '../../i18n';
@@ -7,6 +8,7 @@ import { formatTokens } from '../../lib/format';
 import { contextWindowOf, modelLabel, resolveModel, sameModel } from '../../lib/models';
 import {
   cancelRun,
+  compactSession,
   NEW_CHAT_KEY,
   openSettings,
   sendMessage,
@@ -120,6 +122,7 @@ export function Composer({ session, running }: ComposerProps) {
           ]}
         />
         <span className="composer-spacer" />
+        {session && <CompactButton session={session} disabled={busy} />}
         {session && <ContextMeter tokens={session.contextTokens} modelRef={modelRef} />}
         {running ? (
           <IconButton
@@ -219,6 +222,33 @@ function ModelPicker({ value }: { value: ModelRef | null }) {
         </>
       )}
     </Menu>
+  );
+}
+
+function CompactButton({ session, disabled }: { session: Session; disabled: boolean }) {
+  const { t } = useT();
+  const [pending, setPending] = useState(false);
+  const possible = useMemo(() => canCompact(session.messages), [session.messages]);
+  const enabled = possible && !disabled && !pending;
+  return (
+    <IconButton
+      label={possible ? t('composer.compact') : t('composer.compactNothing')}
+      title={possible ? `${t('composer.compact')} — ${t('composer.compactHint')}` : t('composer.compactNothing')}
+      size="sm"
+      className="composer-compact"
+      data-testid="compact-context"
+      disabled={!enabled}
+      onClick={async () => {
+        setPending(true);
+        try {
+          await compactSession(session.id);
+        } finally {
+          setPending(false);
+        }
+      }}
+    >
+      <Shrink size={14} />
+    </IconButton>
   );
 }
 

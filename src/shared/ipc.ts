@@ -11,6 +11,7 @@ import type {
   ApprovalRequest,
   ChatMessage,
   CommandRule,
+  CompactionTrigger,
   ConnectionTestResult,
   ErrorInfo,
   LocalServerInfo,
@@ -28,6 +29,7 @@ import type {
   TodoItem,
   ToolResultPart,
   UsageTotals,
+  UserMessage,
 } from './types';
 
 /** Main -> renderer event stream for agent runs. Every event names its session. */
@@ -49,6 +51,16 @@ export type AgentEvent = { sessionId: string } & (
   | { type: 'tool_output'; toolCallId: string; chunk: string }
   | { type: 'tool_finished'; toolCallId: string; result: ToolResultPart }
   | { type: 'todos_updated'; todos: TodoItem[] }
+  /** The older part of the context is being summarized. */
+  | { type: 'compaction_started'; trigger: CompactionTrigger }
+  /**
+   * Authoritative insert of a summary message into session.messages, directly
+   * before `beforeMessageId` (appended when null). Earlier messages stay in the
+   * history but are no longer sent to the model.
+   */
+  | { type: 'compaction_finished'; message: UserMessage; beforeMessageId: string | null }
+  /** Summarization failed or was cancelled; the session is unchanged. */
+  | { type: 'compaction_failed'; trigger: CompactionTrigger; error: ErrorInfo }
   /** Any change of session metadata (title, model, usage, mode, rules). */
   | {
       type: 'session_updated';
@@ -91,6 +103,12 @@ export interface IpcInvokeMap {
   'agent:send': { args: [sessionId: string, text: string]; result: void };
   'agent:cancel': { args: [sessionId: string]; result: void };
   'agent:resolveApproval': { args: [sessionId: string, approvalId: string, decision: ApprovalDecision]; result: void };
+  /**
+   * Summarizes the older part of the conversation now. Runs like an agent run
+   * (run_started ... run_finished, cancellable); resolves once it is accepted.
+   * Errors: `busy` while a run is active, `invalid_input` when there is nothing to compact.
+   */
+  'agent:compact': { args: [sessionId: string]; result: void };
 }
 
 export interface IpcEventMap {
@@ -122,6 +140,7 @@ export const IPC_INVOKE_CHANNELS = [
   'agent:send',
   'agent:cancel',
   'agent:resolveApproval',
+  'agent:compact',
 ] as const satisfies readonly IpcInvokeChannel[];
 
 export const IPC_EVENT_CHANNELS = ['agent:event', 'settings:changed'] as const satisfies readonly IpcEventChannel[];
