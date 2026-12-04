@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Creates (or removes) Desktop and Start Menu shortcuts for the portable AIA II app.
+  Creates (or removes) Desktop and Start Menu shortcuts for the portable AIA II app
+  (the zip / release\win-unpacked). Not needed with the installer, which makes its own.
 
 .DESCRIPTION
   Uses WScript.Shell COM, so nothing needs to be installed. The shortcut targets the
@@ -8,7 +9,7 @@
 
 .PARAMETER AppDir
   Folder containing "AIA II.exe". Defaults to this script's folder when the script sits
-  next to the exe (as in the packaged app), otherwise to ..\release\AIA II-win-x64.
+  next to the exe, otherwise to ..\release\win-unpacked.
 
 .PARAMETER DesktopDir
   Where to put the Desktop shortcut. Defaults to the current user's Desktop.
@@ -40,7 +41,7 @@ if (-not $AppDir) {
   if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $ExeName)) {
     $AppDir = $PSScriptRoot
   } else {
-    $AppDir = Join-Path (Split-Path $PSScriptRoot -Parent) "release\$ProductName-win-x64"
+    $AppDir = Join-Path (Split-Path $PSScriptRoot -Parent) "release\win-unpacked"
   }
 }
 

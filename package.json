@@ -14,8 +14,13 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "e2e": "node tests/e2e/run.mjs",
-    "package": "node scripts/package.mjs",
-    "dist": "electron-vite build && node scripts/package.mjs"
+    "package": "node scripts/dist.mjs",
+    "dist": "electron-vite build && node scripts/dist.mjs",
+    "dist:installer": "electron-vite build && node scripts/dist.mjs --nsis",
+    "dist:zip": "electron-vite build && node scripts/dist.mjs --zip",
+    "dist:dir": "electron-vite build && node scripts/dist.mjs --dir",
+    "verify:package": "node scripts/package-verify.mjs",
+    "verify:installer": "node scripts/installer-verify.mjs"
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "1.16.0",

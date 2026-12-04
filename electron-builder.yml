@@ -1,0 +1,100 @@
+# electron-builder config for AIA II (Windows x64: NSIS installer + portable zip).
+# Normally driven by `npm run dist` (scripts/dist.mjs), which snapshots out/ into a
+# staging app dir and overrides `directories.app` / `electronDist` / `electronVersion`.
+# Running `npx electron-builder` directly also works: the `files` filter below packs
+# only out/** + package.json from the project root.
+appId: com.aia.aia-ii
+productName: AIA II
+copyright: Copyright © 2026 AIA II
+
+directories:
+  output: release
+  buildResources: resources
+
+# Everything is bundled into out/ by electron-vite; the app needs no node_modules.
+files:
+  - package.json
+  - out/**/*
+  - "!**/*.map"
+asar: true
+npmRebuild: false
+nodeGypRebuild: false
+buildDependenciesFromSource: false
+# Chromium ships no Georgian locale; en-US is enough for Chromium's own UI strings.
+electronLanguages:
+  - en-US
+electronDist: node_modules/electron/dist
+afterPack: scripts/after-pack.cjs
+
+# The main process loads the window icon from process.resourcesPath/icon.ico.
+extraResources:
+  - from: resources/icon.ico
+    to: icon.ico
+  - from: resources/icon.png
+    to: icon.png
+
+# Modern toolsets: rcedit/signtool come as plain zips (no symlinks, no admin or
+# Developer Mode needed - the legacy winCodeSign-2.6.0.7z fails to extract without them).
+# NSIS stays on the default (legacy 3.0.4.1, makensis.exe called directly): the "1.2.1"
+# bundle runs makensis through a makensis.cmd wrapper that mangles the quoted -D defines
+# on Windows ("unterminated string parsing line at <command line>").
+toolsets:
+  winCodeSign: "1.1.0"
+
+publish: null
+
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: zip
+      arch: [x64]
+  icon: resources/icon.ico
+  # Portable zip name (the nsis block below overrides it for the installer).
+  artifactName: AIA-II-${version}-win-${arch}.${ext}
+  # Sets icon + version info on "AIA II.exe" (rcedit), and signs it when a cert is configured.
+  signAndEditExecutable: true
+  requestedExecutionLevel: asInvoker
+  # ----------------------------------------------------------------- CODE SIGNING
+  # Unsigned by default. To sign, set before building (no config change needed):
+  #   $env:CSC_LINK = "C:\path\to\cert.pfx"   # or base64 / https URL
+  #   $env:CSC_KEY_PASSWORD = "..."
+  # For a cert in the Windows store / hardware token instead, uncomment and fill:
+  # signtoolOptions:
+  #   certificateSubjectName: "Your Company Ltd"   # or certificateSha1: "..."
+  #   publisherName: ["Your Company Ltd"]
+  #   rfc3161TimeStampServer: http://timestamp.digicert.com
+  #   signingHashAlgorithms: [sha256]
+  # Azure Trusted Signing alternative: see `azureSignOptions` in electron-builder docs.
+  # --------------------------------------------------------------------------------
+
+nsis:
+  artifactName: AIA-II-Setup-${version}.${ext}
+  oneClick: false
+  # Per-user install by default (no UAC prompt); the "all users" option elevates.
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: AIA II
+  uninstallDisplayName: AIA II
+  installerIcon: resources/icon.ico
+  uninstallerIcon: resources/icon.ico
+  installerHeaderIcon: resources/icon.ico
+  runAfterFinish: true
+  # Keep %APPDATA%\AIA II (settings, chats) on uninstall. Users who want it gone can
+  # delete that folder; silent uninstall also accepts --delete-app-data explicitly.
+  deleteAppDataOnUninstall: false
+  differentialPackage: false
+  # Drops the installer copy electron-builder keeps for electron-updater (we have none).
+  include: resources/installer.nsh
+  installerLanguages:
+    - en_US
+    - ka_GE
+  multiLanguageInstaller: true
+  displayLanguageSelector: false
+  # NSIS's Georgian language file lacks a few MultiUser strings (install-mode page); makensis
+  # warns and falls back to English for them. Don't let that warning fail the build.
+  warningsAsErrors: false
+  unicode: true
